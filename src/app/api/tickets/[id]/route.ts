@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { createServerClient } from "@supabase/ssr";
+import { createClient as createSupabaseAdminClient } from "@supabase/supabase-js";
 import { sendNotification, notifyAdmins } from "@/lib/notifications";
 
 // GET /api/tickets/[id] -> get single ticket details with comments
@@ -415,6 +416,14 @@ export async function PATCH(
 
     // Ticket Transfer to another system (Only PM, TECH, and ADMIN)
     let transferNotice: { oldSystemName: string; newSystemName: string } | null = null;
+    let preTransferTicket: {
+      id: string;
+      ticket_number: string;
+      title: string;
+      client_id: string;
+      system_type_id: string | null;
+    } | null = null;
+
     if (systemTypeId) {
       if (
         actingProfile?.role !== "PM" &&
@@ -430,7 +439,7 @@ export async function PATCH(
       const [{ data: oldTicket }, { data: newSystem }] = await Promise.all([
         supabase
           .from("tickets")
-          .select("id, ticket_number, title, system_type_id, system_types(name)")
+          .select("id, ticket_number, title, client_id, system_type_id, system_types(name)")
           .eq("id", id)
           .single(),
         supabase
@@ -439,6 +448,21 @@ export async function PATCH(
           .eq("id", systemTypeId)
           .single(),
       ]);
+
+      if (!oldTicket) {
+        return NextResponse.json(
+          { error: "Ticket not found or you do not have permission to transfer it." },
+          { status: 403 }
+        );
+      }
+
+      preTransferTicket = {
+        id: oldTicket.id,
+        ticket_number: oldTicket.ticket_number,
+        title: oldTicket.title,
+        client_id: oldTicket.client_id,
+        system_type_id: oldTicket.system_type_id,
+      };
 
       const oldSystemName = (oldTicket as any)?.system_types?.name || "Previous System";
       const newSystemName = newSystem?.name || "New System";
@@ -452,12 +476,48 @@ export async function PATCH(
       transferNotice = { oldSystemName, newSystemName };
     }
 
-    const { data: updatedTicket, error: updateError } = await supabase
-      .from("tickets")
-      .update(updatePayload)
-      .eq("id", id)
-      .select()
-      .single();
+    const adminDb =
+      transferNotice && process.env.SUPABASE_SERVICE_ROLE_KEY
+        ? createSupabaseAdminClient(
+            process.env.NEXT_PUBLIC_SUPABASE_URL!,
+            process.env.SUPABASE_SERVICE_ROLE_KEY,
+            { auth: { autoRefreshToken: false, persistSession: false } }
+          )
+        : null;
+
+    let updatedTicket: any = null;
+    let updateError: { message: string } | null = null;
+
+    if (transferNotice) {
+      // Transferring moves the ticket outside the TECH/PM user's SELECT RLS scope.
+      // Avoid RETURNING (*) under user RLS so Postgres does not reject the new row.
+      if (adminDb) {
+        const res = await adminDb
+          .from("tickets")
+          .update(updatePayload)
+          .eq("id", id)
+          .select()
+          .single();
+        updatedTicket = res.data;
+        updateError = res.error;
+      } else {
+        const res = await supabase
+          .from("tickets")
+          .update(updatePayload)
+          .eq("id", id);
+        updateError = res.error;
+        updatedTicket = preTransferTicket ? { ...preTransferTicket, ...updatePayload } : null;
+      }
+    } else {
+      const res = await supabase
+        .from("tickets")
+        .update(updatePayload)
+        .eq("id", id)
+        .select()
+        .single();
+      updatedTicket = res.data;
+      updateError = res.error;
+    }
 
     if (updateError) {
       return NextResponse.json({ error: updateError.message }, { status: 400 });
@@ -477,7 +537,7 @@ export async function PATCH(
         const noteText = transferReason?.trim() ? ` Reason: ${transferReason.trim()}` : "";
         const noticeMsg = `[System Notice] Ticket transferred from "${transferNotice.oldSystemName}" to "${transferNotice.newSystemName}" by ${actorName}.${noteText}`;
 
-        await supabase.from("ticket_comments").insert({
+        await (adminDb || supabase).from("ticket_comments").insert({
           ticket_id: id,
           user_id: user.id,
           content: noticeMsg,
