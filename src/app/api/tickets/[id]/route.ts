@@ -385,6 +385,34 @@ export async function PATCH(
       .eq("id", user.id)
       .single();
 
+    const actingRole = actingProfile?.role || "CLIENT";
+    const isStaffActor =
+      actingRole === "ADMIN" ||
+      actingRole === "PM" ||
+      actingRole === "DEV" ||
+      actingRole === "TECH";
+
+    if (!isStaffActor) {
+      return NextResponse.json(
+        { error: "Forbidden: Only staff members can update ticket details." },
+        { status: 403 }
+      );
+    }
+
+    // Verify the acting staff member has SELECT access to this ticket under RLS before updating
+    const { data: accessibleTicket } = await supabase
+      .from("tickets")
+      .select("id, ticket_number, title, client_id, system_type_id, system_types(name)")
+      .eq("id", id)
+      .single();
+
+    if (!accessibleTicket) {
+      return NextResponse.json(
+        { error: "Ticket not found or you do not have permission to update it." },
+        { status: 403 }
+      );
+    }
+
     if (status) {
       updatePayload.status = status;
       if (status === "RESOLVED") {
@@ -407,7 +435,7 @@ export async function PATCH(
     // Record the handling PM on the ticket so if multiple PMs share a system,
     // credit goes strictly to the PM who triaged/assigned/resolved it.
     if (
-      actingProfile?.role === "PM" &&
+      actingRole === "PM" &&
       !systemTypeId &&
       (status !== undefined || assignedDevId !== undefined || pmNotes !== undefined)
     ) {
@@ -416,19 +444,11 @@ export async function PATCH(
 
     // Ticket Transfer to another system (Only PM, TECH, and ADMIN)
     let transferNotice: { oldSystemName: string; newSystemName: string } | null = null;
-    let preTransferTicket: {
-      id: string;
-      ticket_number: string;
-      title: string;
-      client_id: string;
-      system_type_id: string | null;
-    } | null = null;
-
     if (systemTypeId) {
       if (
-        actingProfile?.role !== "PM" &&
-        actingProfile?.role !== "ADMIN" &&
-        actingProfile?.role !== "TECH"
+        actingRole !== "PM" &&
+        actingRole !== "ADMIN" &&
+        actingRole !== "TECH"
       ) {
         return NextResponse.json(
           { error: "Only Heads, Tech Support, and Admins can transfer tickets to another system." },
@@ -436,35 +456,13 @@ export async function PATCH(
         );
       }
 
-      const [{ data: oldTicket }, { data: newSystem }] = await Promise.all([
-        supabase
-          .from("tickets")
-          .select("id, ticket_number, title, client_id, system_type_id, system_types(name)")
-          .eq("id", id)
-          .single(),
-        supabase
-          .from("system_types")
-          .select("id, name")
-          .eq("id", systemTypeId)
-          .single(),
-      ]);
+      const { data: newSystem } = await supabase
+        .from("system_types")
+        .select("id, name")
+        .eq("id", systemTypeId)
+        .single();
 
-      if (!oldTicket) {
-        return NextResponse.json(
-          { error: "Ticket not found or you do not have permission to transfer it." },
-          { status: 403 }
-        );
-      }
-
-      preTransferTicket = {
-        id: oldTicket.id,
-        ticket_number: oldTicket.ticket_number,
-        title: oldTicket.title,
-        client_id: oldTicket.client_id,
-        system_type_id: oldTicket.system_type_id,
-      };
-
-      const oldSystemName = (oldTicket as any)?.system_types?.name || "Previous System";
+      const oldSystemName = (accessibleTicket as any)?.system_types?.name || "Previous System";
       const newSystemName = newSystem?.name || "New System";
 
       updatePayload.system_type_id = systemTypeId;
@@ -476,38 +474,33 @@ export async function PATCH(
       transferNotice = { oldSystemName, newSystemName };
     }
 
-    const adminDb =
-      transferNotice && process.env.SUPABASE_SERVICE_ROLE_KEY
-        ? createSupabaseAdminClient(
-            process.env.NEXT_PUBLIC_SUPABASE_URL!,
-            process.env.SUPABASE_SERVICE_ROLE_KEY,
-            { auth: { autoRefreshToken: false, persistSession: false } }
-          )
-        : null;
+    const adminDb = process.env.SUPABASE_SERVICE_ROLE_KEY
+      ? createSupabaseAdminClient(
+          process.env.NEXT_PUBLIC_SUPABASE_URL!,
+          process.env.SUPABASE_SERVICE_ROLE_KEY,
+          { auth: { autoRefreshToken: false, persistSession: false } }
+        )
+      : null;
 
     let updatedTicket: any = null;
     let updateError: { message: string } | null = null;
 
-    if (transferNotice) {
-      // Transferring moves the ticket outside the TECH/PM user's SELECT RLS scope.
-      // Avoid RETURNING (*) under user RLS so Postgres does not reject the new row.
-      if (adminDb) {
-        const res = await adminDb
-          .from("tickets")
-          .update(updatePayload)
-          .eq("id", id)
-          .select()
-          .single();
-        updatedTicket = res.data;
-        updateError = res.error;
-      } else {
-        const res = await supabase
-          .from("tickets")
-          .update(updatePayload)
-          .eq("id", id);
-        updateError = res.error;
-        updatedTicket = preTransferTicket ? { ...preTransferTicket, ...updatePayload } : null;
-      }
+    if (adminDb) {
+      const res = await adminDb
+        .from("tickets")
+        .update(updatePayload)
+        .eq("id", id)
+        .select()
+        .single();
+      updatedTicket = res.data;
+      updateError = res.error;
+    } else if (transferNotice) {
+      const res = await supabase
+        .from("tickets")
+        .update(updatePayload)
+        .eq("id", id);
+      updateError = res.error;
+      updatedTicket = { ...accessibleTicket, ...updatePayload };
     } else {
       const res = await supabase
         .from("tickets")
